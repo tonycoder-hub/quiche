@@ -1284,6 +1284,129 @@ fn zero_rtt(#[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str) {
     assert_eq!(&b[..12], b"hello, world");
 }
 
+/// 0-RTT accepted with a smaller `initial_max_data` than data already sent.
+///
+/// The session restores a large `max_tx_data`. The client buffers 0-RTT
+/// against that limit, then the resumed server's transport parameters
+/// overwrite it with a smaller value. Send-capacity math must saturate
+/// instead of underflowing, and connection-level flow control must still
+/// reject further data.
+#[rstest]
+fn zero_rtt_smaller_initial_max_data_saturates_tx_cap(
+    #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,
+) {
+    const SESSION_TICKET_KEY: [u8; 48] = [0xa; 48];
+    // Remembered by the session ticket.
+    const RESTORED_MAX_DATA: u64 = 30;
+    // Advertised on the resumed connection. Below data already sent.
+    const RESUMED_MAX_DATA: u64 = 5;
+    let early_data = b"hello, world";
+
+    // A single-Initial ClientHello lets the server enter early data after
+    // one `recv`.
+    let mut config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
+    assert_eq!(config.set_cc_algorithm_name(cc_algorithm_name), Ok(()));
+    config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    config.set_initial_max_data(RESTORED_MAX_DATA);
+    config.set_initial_max_stream_data_bidi_local(15);
+    config.set_initial_max_stream_data_bidi_remote(15);
+    config.set_initial_max_streams_bidi(3);
+    config.enable_early_data();
+    config.verify_peer(false);
+    config.set_ticket_key(&SESSION_TICKET_KEY).unwrap();
+
+    let mut pipe = test_utils::Pipe::with_config(&mut config).unwrap();
+    assert_eq!(pipe.handshake(), Ok(()));
+    assert_eq!(pipe.client.max_tx_data, RESTORED_MAX_DATA);
+
+    let session = pipe.client.session().unwrap().to_vec();
+
+    let mut server_config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
+    assert_eq!(
+        server_config.set_cc_algorithm_name(cc_algorithm_name),
+        Ok(())
+    );
+    server_config
+        .load_cert_chain_from_pem_file("examples/cert.crt")
+        .unwrap();
+    server_config
+        .load_priv_key_from_pem_file("examples/cert.key")
+        .unwrap();
+    server_config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    server_config.set_initial_max_data(RESUMED_MAX_DATA);
+    server_config.set_initial_max_stream_data_bidi_local(15);
+    server_config.set_initial_max_stream_data_bidi_remote(15);
+    server_config.set_initial_max_streams_bidi(3);
+    server_config.enable_early_data();
+    server_config.verify_peer(false);
+    server_config.set_ticket_key(&SESSION_TICKET_KEY).unwrap();
+
+    let mut client_config = test_utils::config_no_pq(PROTOCOL_VERSION).unwrap();
+    assert_eq!(
+        client_config.set_cc_algorithm_name(cc_algorithm_name),
+        Ok(())
+    );
+    client_config
+        .set_application_protos(&[b"proto1", b"proto2"])
+        .unwrap();
+    client_config.enable_early_data();
+    client_config.verify_peer(false);
+
+    let mut pipe = test_utils::Pipe::with_client_and_server_config(
+        &mut client_config,
+        &mut server_config,
+    )
+    .unwrap();
+
+    assert_eq!(pipe.client.set_session(&session), Ok(()));
+    assert_eq!(pipe.client.max_tx_data, RESTORED_MAX_DATA);
+
+    // ClientHello. The resumed server accepts 0-RTT.
+    let flight = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(pipe.client.is_in_early_data());
+    test_utils::process_flight(&mut pipe.server, flight).unwrap();
+    assert!(pipe.server.is_in_early_data());
+
+    // Send 0-RTT stream data against the session-restored limit. Hold the
+    // packet so the server can still answer the handshake; `tx_data` already
+    // counts the buffered bytes.
+    assert_eq!(
+        pipe.client.stream_send(4, early_data, false),
+        Ok(early_data.len())
+    );
+    assert_eq!(pipe.client.tx_data, early_data.len() as u64);
+    assert!(pipe.client.tx_data > RESUMED_MAX_DATA);
+    let zrtt = test_utils::emit_flight(&mut pipe.client).unwrap();
+    assert!(!zrtt.is_empty());
+
+    // The handshake flight carries the smaller `initial_max_data`.
+    let flight = test_utils::emit_flight(&mut pipe.server).unwrap();
+    test_utils::process_flight(&mut pipe.client, flight).unwrap();
+
+    assert_eq!(pipe.client.max_tx_data, RESUMED_MAX_DATA);
+    assert_eq!(pipe.client.tx_data, early_data.len() as u64);
+    assert!(pipe.client.max_tx_data < pipe.client.tx_data);
+    assert_eq!(pipe.client.tx_cap, 0);
+    assert!(!pipe.client.is_closed());
+
+    // Further sends are blocked by connection-level flow control. A wrapped
+    // `tx_cap` would accept this write.
+    assert_eq!(pipe.client.stream_send(4, b"!", false), Err(Error::Done));
+    assert_eq!(pipe.client.stream_writable(4, 1), Ok(false));
+    assert_eq!(pipe.client.tx_cap, 0);
+    assert_eq!(pipe.client.tx_data, early_data.len() as u64);
+}
+
 #[rstest]
 fn stream_send_on_32bit_arch(
     #[values("cubic", "bbr2_gcongestion")] cc_algorithm_name: &str,

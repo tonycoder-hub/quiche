@@ -6140,7 +6140,9 @@ impl<F: BufFactory> Connection<F> {
         //
         // Note that this is separate from "send capacity" as that also takes
         // congestion control into consideration.
-        if self.max_tx_data - self.tx_data < len as u64 {
+        //
+        // Saturate: a resumed `initial_max_data` can be lower than `tx_data`.
+        if self.max_tx_data.saturating_sub(self.tx_data) < len as u64 {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -6664,7 +6666,8 @@ impl<F: BufFactory> Connection<F> {
 
         let priority_key = Arc::clone(&stream.priority_key);
 
-        if self.max_tx_data - self.tx_data < len as u64 {
+        // Saturate: a resumed `initial_max_data` can be lower than `tx_data`.
+        if self.max_tx_data.saturating_sub(self.tx_data) < len as u64 {
             self.blocked_limit = Some(self.max_tx_data);
         }
 
@@ -9177,8 +9180,13 @@ impl<F: BufFactory> Connection<F> {
             Err(_) => 0,
         };
 
-        let cap =
-            cmp::min(cwin_available, self.max_tx_data - self.tx_data) as usize;
+        // Saturate: a resumed `initial_max_data` can be lower than `tx_data`
+        // after 0-RTT is accepted. A wrapping subtraction would make `tx_cap`
+        // enormous and stop enforcing connection-level flow control.
+        let cap = cmp::min(
+            cwin_available,
+            self.max_tx_data.saturating_sub(self.tx_data),
+        ) as usize;
         self.tx_cap = (cap as f64 * self.tx_cap_factor).ceil() as usize;
     }
 
